@@ -1,0 +1,7 @@
+.env
+.spotify_token.json
+my_playlists*.json
+playlist_report*.txt
+.venv/
+__pycache__/
+*.pyc
