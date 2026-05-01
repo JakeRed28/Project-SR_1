@@ -4,6 +4,7 @@ import os
 import secrets
 import time
 import webbrowser
+from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -19,11 +20,14 @@ API_BASE_URL = "https://api.spotify.com/v1"
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:3000"
 TOKEN_CACHE_PATH = Path(".spotify_token.json")
 DEFAULT_REPORT_PATH = "playlist_report.txt"
+DEFAULT_RECOMMENDATION_PATH = "ai_recommendations.md"
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 PLAYLIST_SCOPES = [
     "playlist-read-private",
     "playlist-read-collaborative",
     "user-library-read",
 ]
+AI_RECOMMENDATION_SCOPES = PLAYLIST_SCOPES + ["user-top-read"]
 
 
 class SpotifyAPIError(RuntimeError):
@@ -238,6 +242,22 @@ class SpotifyClient:
     def get_artist(self, artist_id: str) -> dict[str, Any]:
         return self.request("GET", f"/artists/{artist_id}")
 
+    def get_artists(self, artist_ids: list[str]) -> dict[str, dict[str, Any]]:
+        artists_by_id: dict[str, dict[str, Any]] = {}
+        unique_artist_ids = list(dict.fromkeys(artist_id for artist_id in artist_ids if artist_id))
+
+        for artist_id_chunk in chunked(unique_artist_ids, 50):
+            data = self.request(
+                "GET",
+                "/artists",
+                params={"ids": ",".join(artist_id_chunk)},
+            )
+            for artist in data.get("artists", []):
+                if artist and artist.get("id"):
+                    artists_by_id[artist["id"]] = artist
+
+        return artists_by_id
+
     def get_album(self, album_id: str, *, market: str | None = None) -> dict[str, Any]:
         params = {"market": market} if market else None
         return self.request("GET", f"/albums/{album_id}", params=params)
@@ -317,6 +337,61 @@ class SpotifyClient:
 
         return items
 
+    def get_current_user_top_artists(
+        self,
+        *,
+        time_range: str,
+    ) -> list[dict[str, Any]]:
+        artists: list[dict[str, Any]] = []
+        next_url: str | None = "/me/top/artists"
+        params: dict[str, Any] | None = {
+            "limit": 50,
+            "offset": 0,
+            "time_range": time_range,
+        }
+
+        while next_url:
+            page = self.request("GET", next_url, params=params)
+            artists.extend(page.get("items", []))
+            next_url = page.get("next")
+            params = None
+
+        return artists
+
+    def get_user_taste_metadata(self) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "top_artists_by_time_range": {},
+            "top_artist_genres": [],
+        }
+        genre_counter: Counter[str] = Counter()
+
+        for time_range in ["short_term", "medium_term", "long_term"]:
+            try:
+                artists = self.get_current_user_top_artists(time_range=time_range)
+            except SpotifyAPIError as error:
+                metadata["top_artists_by_time_range"][time_range] = {
+                    "error": str(error),
+                }
+                continue
+
+            simplified_artists = []
+            for artist in artists:
+                genres = artist.get("genres", [])
+                genre_counter.update(genres)
+                simplified_artists.append(
+                    {
+                        "name": artist.get("name"),
+                        "genres": genres,
+                        "popularity": artist.get("popularity"),
+                        "url": artist.get("external_urls", {}).get("spotify"),
+                    }
+                )
+
+            metadata["top_artists_by_time_range"][time_range] = simplified_artists
+
+        metadata["top_artist_genres"] = genre_counter.most_common(60)
+        return metadata
+
     def get_liked_songs_collection(
         self,
         *,
@@ -368,7 +443,25 @@ class SpotifyClient:
         if include_liked_songs:
             playlists.append(self.get_liked_songs_collection(market=market))
 
+        self.enrich_playlists_with_artist_genres(playlists)
         return playlists
+
+    def enrich_playlists_with_artist_genres(self, playlists: list[dict[str, Any]]) -> None:
+        artist_ids = collect_artist_ids(playlists)
+        if not artist_ids:
+            return
+
+        try:
+            artists_by_id = self.get_artists(artist_ids)
+        except SpotifyAPIError:
+            return
+
+        for playlist in playlists:
+            for item in playlist.get("items", []):
+                item_genres: set[str] = set()
+                for artist_id in item.get("artist_ids", []):
+                    item_genres.update(artists_by_id.get(artist_id, {}).get("genres", []))
+                item["genres"] = sorted(item_genres)
 
     def get_current_user_playlists_with_tracks(
         self,
@@ -488,6 +581,18 @@ def scopes_are_granted(granted_scope: str, required_scopes: list[str]) -> bool:
     return set(required_scopes).issubset(granted)
 
 
+def chunked(items: list[str], size: int) -> list[list[str]]:
+    return [items[index : index + size] for index in range(0, len(items), size)]
+
+
+def collect_artist_ids(playlists: list[dict[str, Any]]) -> list[str]:
+    artist_ids: list[str] = []
+    for playlist in playlists:
+        for item in playlist.get("items", []):
+            artist_ids.extend(item.get("artist_ids", []))
+    return list(dict.fromkeys(artist_ids))
+
+
 def print_track_results(data: dict[str, Any]) -> None:
     tracks = data.get("tracks", {}).get("items", [])
     if not tracks:
@@ -572,6 +677,8 @@ def simplify_playlist_item(item: dict[str, Any]) -> dict[str, Any]:
             "type": "unavailable",
             "name": "Unavailable item",
             "artists": [],
+            "artist_ids": [],
+            "genres": [],
             "album": None,
             "id": None,
             "uri": None,
@@ -583,15 +690,24 @@ def simplify_playlist_item(item: dict[str, Any]) -> dict[str, Any]:
     item_type = spotify_item.get("type", "track")
     if item_type == "episode":
         artists = [spotify_item.get("show", {}).get("name", "Unknown show")]
+        artist_ids: list[str] = []
         album = spotify_item.get("show", {}).get("name")
     else:
-        artists = [artist["name"] for artist in spotify_item.get("artists", [])]
+        artist_entries = spotify_item.get("artists", [])
+        artists = [artist["name"] for artist in artist_entries]
+        artist_ids = [
+            artist["id"]
+            for artist in artist_entries
+            if artist.get("id")
+        ]
         album = spotify_item.get("album", {}).get("name")
 
     return {
         "type": item_type,
         "name": spotify_item.get("name", "Unknown title"),
         "artists": artists,
+        "artist_ids": artist_ids,
+        "genres": [],
         "album": album,
         "id": spotify_item.get("id"),
         "uri": spotify_item.get("uri"),
@@ -599,6 +715,9 @@ def simplify_playlist_item(item: dict[str, Any]) -> dict[str, Any]:
         "added_at": item.get("added_at"),
         "added_by": item.get("added_by", {}).get("id"),
         "is_local": spotify_item.get("is_local", False),
+        "duration_ms": spotify_item.get("duration_ms"),
+        "explicit": spotify_item.get("explicit"),
+        "popularity": spotify_item.get("popularity"),
     }
 
 
@@ -721,9 +840,14 @@ def format_playlist_item(
     artists = ", ".join(item.get("artists", [])) or "Unknown artist"
     lines = [f"{indent}{index}. {item['name']} - {artists}"]
 
+    if item.get("genres"):
+        lines.append(f"{indent}   Genres: {', '.join(item['genres'])}")
+
     optional_fields = [
         ("Album", item.get("album")),
         ("Type", item.get("type")),
+        ("Popularity", item.get("popularity")),
+        ("Explicit", item.get("explicit")),
         ("ID", item.get("id")),
         ("URI", item.get("uri")),
         ("URL", item.get("url")),
@@ -735,6 +859,303 @@ def format_playlist_item(
             lines.append(f"{indent}   {label}: {value}")
 
     return lines
+
+
+def load_openai_config(model_override: str | None = None) -> tuple[str, str]:
+    load_dotenv()
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key or api_key == "your_openai_api_key_here":
+        raise RuntimeError(
+            "Set OPENAI_API_KEY in your .env file before using --ai-recommendations."
+        )
+
+    model = model_override or os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+    return api_key, model
+
+
+def build_music_profile(
+    playlists: list[dict[str, Any]],
+    *,
+    max_tracks: int,
+    taste_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    track_entries: dict[str, dict[str, Any]] = {}
+    list_summaries: list[dict[str, Any]] = []
+    overall_artists: Counter[str] = Counter()
+    overall_genres: Counter[str] = Counter()
+
+    for playlist in playlists:
+        items = playlist.get("items", [])
+        list_artists: Counter[str] = Counter()
+        list_genres: Counter[str] = Counter()
+
+        for item in items:
+            artists = item.get("artists", [])
+            genres = item.get("genres", [])
+            list_artists.update(artists)
+            overall_artists.update(artists)
+            list_genres.update(genres)
+            overall_genres.update(genres)
+            merge_track_entry(track_entries, playlist, item)
+
+        list_summaries.append(
+            {
+                "name": playlist.get("name"),
+                "kind": "liked_songs" if is_library_collection(playlist) else "playlist",
+                "visibility": playlist_visibility(playlist),
+                "track_count": len(items),
+                "top_artists": list_artists.most_common(12),
+                "top_genres": list_genres.most_common(12),
+            }
+        )
+
+    tracks = sorted(
+        track_entries.values(),
+        key=music_profile_track_score,
+        reverse=True,
+    )
+    if max_tracks > 0:
+        tracks = tracks[:max_tracks]
+
+    return {
+        "profile_notes": [
+            "Tracks come from owned Spotify playlists and the Liked Songs library.",
+            "Genres come from Spotify artist metadata when available.",
+            "All lists are used for aggregate taste signals, while the tracks array is a ranked compact sample.",
+            "Tone and mood should be inferred from track, artist, album, genre, and playlist context.",
+            "Spotify audio files are not downloaded or analyzed.",
+        ],
+        "totals": {
+            "lists": len(playlists),
+            "owned_playlists": sum(
+                1 for playlist in playlists if not is_library_collection(playlist)
+            ),
+            "library_collections": sum(
+                1 for playlist in playlists if is_library_collection(playlist)
+            ),
+            "listed_items": sum(len(playlist.get("items", [])) for playlist in playlists),
+            "unique_tracks_in_profile": len(tracks),
+            "unique_tracks_available_before_limit": len(track_entries),
+        },
+        "top_artists": overall_artists.most_common(40),
+        "top_genres": overall_genres.most_common(40),
+        "spotify_taste_metadata": taste_metadata or {},
+        "lists": list_summaries,
+        "tracks": [compact_track_for_ai(track) for track in tracks],
+    }
+
+
+def merge_track_entry(
+    track_entries: dict[str, dict[str, Any]],
+    playlist: dict[str, Any],
+    item: dict[str, Any],
+) -> None:
+    item_key = item.get("id") or f"{item.get('name')}::{','.join(item.get('artists', []))}"
+    source_name = playlist.get("name", "Unknown list")
+    is_liked_song = playlist.get("id") == "liked-songs"
+
+    if item_key not in track_entries:
+        track_entries[item_key] = {
+            "name": item.get("name"),
+            "artists": item.get("artists", []),
+            "album": item.get("album"),
+            "genres": item.get("genres", []),
+            "type": item.get("type"),
+            "id": item.get("id"),
+            "uri": item.get("uri"),
+            "url": item.get("url"),
+            "popularity": item.get("popularity"),
+            "explicit": item.get("explicit"),
+            "duration_ms": item.get("duration_ms"),
+            "sources": [],
+            "source_count": 0,
+            "in_liked_songs": False,
+        }
+
+    entry = track_entries[item_key]
+    if source_name not in entry["sources"]:
+        entry["sources"].append(source_name)
+    entry["source_count"] = len(entry["sources"])
+    entry["in_liked_songs"] = bool(entry["in_liked_songs"] or is_liked_song)
+    entry["genres"] = sorted(set(entry.get("genres", [])) | set(item.get("genres", [])))
+
+
+def music_profile_track_score(track: dict[str, Any]) -> float:
+    score = float(track.get("source_count", 0)) * 4
+    if track.get("in_liked_songs"):
+        score += 6
+    if isinstance(track.get("popularity"), int):
+        score += track["popularity"] / 25
+    if track.get("genres"):
+        score += 1
+    return score
+
+
+def compact_track_for_ai(track: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": track.get("name"),
+        "artists": track.get("artists", []),
+        "album": track.get("album"),
+        "genres": track.get("genres", []),
+        "popularity": track.get("popularity"),
+        "explicit": track.get("explicit"),
+        "source_count": track.get("source_count"),
+        "in_liked_songs": track.get("in_liked_songs"),
+        "sources": track.get("sources", [])[:8],
+        "url": track.get("url"),
+    }
+
+
+def build_recommendation_prompt(profile: dict[str, Any]) -> str:
+    return (
+        "Analyze this Spotify music profile and recommend tracks.\n\n"
+        "The profile is compact JSON built from owned playlists and Liked Songs. "
+        "Use the playlist names, repeated tracks, Liked Songs membership, artists, albums, "
+        "Spotify top-artist genres when available, popularity values, explicit flags, and URLs. "
+        "Infer tone, mood, energy, and use cases from metadata. Do not claim you listened to audio.\n\n"
+        "Return a Markdown report with these sections:\n"
+        "1. Taste Profile: concise summary of dominant genres, tones, energy, and patterns.\n"
+        "2. Best Tracks Already In The Library: 30 ranked tracks from the provided data. "
+        "Include title, artist, why it fits, tone/mood, matching signals, source lists, and URL when present.\n"
+        "3. Hidden Gems: 15 tracks from the provided data that look underused, niche, or especially compatible.\n"
+        "4. New Discovery Suggestions: 20 tracks that are likely to fit but are not necessarily in the provided data. "
+        "Clearly mark them as AI-inferred and not verified against the user's Spotify library.\n"
+        "5. Playlist-Specific Recommendations: for the most distinct lists, explain what to play next and why.\n"
+        "6. Recommendation Strategy: what to explore next by genre, artist family, tone, and playlist direction.\n\n"
+        "Be specific. Prefer track recommendations over generic artist advice. "
+        "Avoid recommending the same song twice.\n\n"
+        f"Spotify profile JSON:\n{json.dumps(profile, ensure_ascii=False, indent=2)}"
+    )
+
+
+def generate_ai_recommendations(
+    playlists: list[dict[str, Any]],
+    *,
+    api_key: str,
+    model: str,
+    output_path: str,
+    max_tracks: int,
+    taste_metadata: dict[str, Any] | None = None,
+) -> None:
+    from openai import OpenAI
+
+    profile = build_music_profile(
+        playlists,
+        max_tracks=max_tracks,
+        taste_metadata=taste_metadata,
+    )
+    client = OpenAI(api_key=api_key)
+    try:
+        response = client.responses.create(
+            model=model,
+            instructions=(
+                "You are a careful music recommendation analyst. You help the user choose "
+                "tracks from their own Spotify data and suggest compatible discoveries. "
+                "Base conclusions on the supplied metadata. Be honest when something is inferred."
+            ),
+            input=build_recommendation_prompt(profile),
+            max_output_tokens=9000,
+        )
+    except Exception as error:
+        save_ai_error_report(
+            output_path,
+            error,
+            model=model,
+            profile=profile,
+        )
+        return
+
+    recommendation_text = extract_openai_text(response)
+    save_ai_recommendation_report(
+        output_path,
+        recommendation_text,
+        model=model,
+        profile=profile,
+    )
+
+
+def extract_openai_text(response: Any) -> str:
+    if getattr(response, "output_text", None):
+        return response.output_text
+
+    output_parts: list[str] = []
+    for output_item in getattr(response, "output", []) or []:
+        for content_item in getattr(output_item, "content", []) or []:
+            text = getattr(content_item, "text", None)
+            if text:
+                output_parts.append(text)
+
+    if output_parts:
+        return "\n".join(output_parts)
+
+    return str(response)
+
+
+def save_ai_recommendation_report(
+    path: str,
+    recommendation_text: str,
+    *,
+    model: str,
+    profile: dict[str, Any],
+) -> None:
+    lines = [
+        "# AI Music Recommendations",
+        "",
+        f"Generated at: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Model: {model}",
+        "",
+        "## Input Summary",
+        "",
+        f"- Lists analyzed: {profile['totals']['lists']}",
+        f"- Owned playlists: {profile['totals']['owned_playlists']}",
+        f"- Library collections: {profile['totals']['library_collections']}",
+        f"- Songs/episodes listed: {profile['totals']['listed_items']}",
+        f"- Unique tracks sent to AI: {profile['totals']['unique_tracks_in_profile']}",
+        "",
+        recommendation_text.strip(),
+        "",
+    ]
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
+    print(f"Saved AI recommendations to {path}")
+
+
+def save_ai_error_report(
+    path: str,
+    error: Exception,
+    *,
+    model: str,
+    profile: dict[str, Any],
+) -> None:
+    lines = [
+        "# AI Music Recommendations",
+        "",
+        f"Generated at: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Model requested: {model}",
+        "",
+        "## Status",
+        "",
+        "The Spotify data export worked, but the OpenAI recommendation call failed.",
+        "",
+        "## OpenAI Error",
+        "",
+        str(error),
+        "",
+        "## Input Summary",
+        "",
+        f"- Lists analyzed: {profile['totals']['lists']}",
+        f"- Owned playlists: {profile['totals']['owned_playlists']}",
+        f"- Library collections: {profile['totals']['library_collections']}",
+        f"- Songs/episodes listed: {profile['totals']['listed_items']}",
+        f"- Unique tracks prepared for AI: {profile['totals']['unique_tracks_in_profile']}",
+        "",
+        "## Next Step",
+        "",
+        "Check that the OpenAI API key has active billing/quota, then run the same command again.",
+        "",
+    ]
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
+    print(f"Saved AI error report to {path}")
 
 
 def main() -> None:
@@ -788,11 +1209,43 @@ def main() -> None:
         default=DEFAULT_REPORT_PATH,
         help="Text report path generated when --include-tracks is used.",
     )
+    parser.add_argument(
+        "--ai-recommendations",
+        action="store_true",
+        help="Send the fetched music profile to OpenAI and save recommendations.",
+    )
+    parser.add_argument(
+        "--recommendation-output",
+        default=DEFAULT_RECOMMENDATION_PATH,
+        help="Markdown file path for AI recommendations.",
+    )
+    parser.add_argument(
+        "--openai-model",
+        default=None,
+        help=f"OpenAI model to use. Defaults to OPENAI_MODEL or {DEFAULT_OPENAI_MODEL}.",
+    )
+    parser.add_argument(
+        "--ai-track-limit",
+        type=int,
+        default=600,
+        help="Maximum ranked unique tracks to send to AI. Use 0 for no limit.",
+    )
     args = parser.parse_args()
+
+    openai_config: tuple[str, str] | None = None
+    if args.ai_recommendations:
+        if not args.my_playlists:
+            parser.error("--ai-recommendations requires --my-playlists.")
+        if not args.include_tracks:
+            parser.error("--ai-recommendations requires --include-tracks.")
+        try:
+            openai_config = load_openai_config(args.openai_model)
+        except RuntimeError as error:
+            parser.error(str(error))
 
     if args.my_playlists:
         spotify = SpotifyClient.from_user_login(
-            PLAYLIST_SCOPES,
+            AI_RECOMMENDATION_SCOPES if args.ai_recommendations else PLAYLIST_SCOPES,
             force_login=args.force_login,
             open_browser=not args.no_browser,
         )
@@ -806,6 +1259,17 @@ def main() -> None:
                 tracks_preview=args.tracks_preview,
             )
             save_playlist_report(args.report_output, playlists)
+            if args.ai_recommendations and openai_config:
+                api_key, model = openai_config
+                taste_metadata = spotify.get_user_taste_metadata()
+                generate_ai_recommendations(
+                    playlists,
+                    api_key=api_key,
+                    model=model,
+                    output_path=args.recommendation_output,
+                    max_tracks=args.ai_track_limit,
+                    taste_metadata=taste_metadata,
+                )
         else:
             playlists = spotify.get_owned_current_user_playlists()
             print_playlist_results(playlists)

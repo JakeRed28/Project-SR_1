@@ -6,6 +6,7 @@ It supports two modes:
 
 - Public catalog calls using the client-credentials flow.
 - User-owned playlist and Liked Songs calls using Spotify login in your browser.
+- AI music recommendations using OpenAI and your Spotify metadata.
 
 ## Setup
 
@@ -30,9 +31,12 @@ Your `.env` file should look like this:
 SPOTIFY_CLIENT_ID=your_client_id_here
 SPOTIFY_CLIENT_SECRET=your_client_secret_here
 SPOTIFY_REDIRECT_URI=http://127.0.0.1:3000
+OPENAI_API_KEY=your_openai_api_key_here
+OPENAI_MODEL=gpt-5.4-mini
 ```
 
 `SPOTIFY_REDIRECT_URI` is optional if you use the default above.
+`OPENAI_MODEL` is optional; the app defaults to `gpt-5.4-mini`.
 
 ## Run
 
@@ -92,6 +96,28 @@ Print every song in the terminal:
 
 ```powershell
 python spotify_api.py --my-playlists --include-tracks --tracks-preview -1
+```
+
+Generate AI recommendations from owned playlists and Liked Songs:
+
+```powershell
+python spotify_api.py --my-playlists --include-tracks --tracks-preview 0 --ai-recommendations
+```
+
+This creates `ai_recommendations.md`. The AI input includes:
+
+- owned playlists
+- Liked Songs
+- songs inside each list
+- playlist names and source lists
+- artists, albums, popularity, explicit flag, and Spotify URLs
+- Spotify top-artist genre data when available
+- inferred tone and mood from the available metadata
+
+Choose a different AI recommendation file:
+
+```powershell
+python spotify_api.py --my-playlists --include-tracks --ai-recommendations --recommendation-output my_ai_recs.md
 ```
 
 The first playlist run opens Spotify login in your browser. After login, the app

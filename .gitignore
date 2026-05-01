@@ -2,6 +2,8 @@
 .spotify_token.json
 my_playlists*.json
 playlist_report*.txt
+ai_recommendations*.md
+nexTrack recomms*.txt
 .venv/
 __pycache__/
 *.pyc
